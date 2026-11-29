@@ -22,41 +22,86 @@ import org.w3c.dom.Document
 import org.w3c.dom.Element
 
 internal const val DCINSIDE_PACKAGE = "com.dcinside.app.android"
-
 /**
- * Removes dangling XML attributes whose definitions were stripped from `attrs.xml` by AGP resource
- * shrinking.
+ * Removes dangling `res-auto` XML attributes whose definitions were stripped from `attrs.xml` by
+ * AGP resource shrinking.
  *
- * Starting in 5.3.32, `MenuPageIndicator` no longer reads `app:deletable`, so AGP strips
- * `<attr name="deletable">` from `resources.arsc` while leaving `app:deletable="true"` in
- * `res/layout/view_menu_recents.xml`. The Android runtime ignores it, but `aapt2 link` fails as soon
- * as any resource patch re-links the APK.
+ * Starting in 5.3.32, AGP strips unused `<attr>` entries from `resources.arsc` (e.g.
+ * `app:deletable` on `MenuPageIndicator` in `res/layout/view_menu_recents.xml`) while leaving the
+ * attribute in compiled layout XMLs. The Android runtime ignores unknown attributes, but
+ * `aapt2 link` fails as soon as any resource patch re-links the APK.
  */
 val fixDanglingAttributesResourcePatch = resourcePatch(
     name = "Fix dangling resource attributes",
-    description = "Removes attributes stripped from attrs.xml that break aapt2 resource linking.",
+    description = "Removes res-auto attributes stripped from attrs.xml that break aapt2 resource linking.",
     use = false,
 ) {
     compatibleWith(DCINSIDE_PACKAGE)
 
     apply {
-        val attrsFile = get("res/values/attrs.xml", copy = false)
-        if (attrsFile.exists() && attrsFile.readText().contains("""name="deletable"""")) {
-            return@apply
-        }
+        val resDir = get("res", copy = false)
+        if (!resDir.isDirectory) return@apply
 
-        val layoutPath = "res/layout/view_menu_recents.xml"
-        if (!get(layoutPath, copy = false).exists()) return@apply
+        val attrNameRegex = Regex("""<attr\b[^>]*\bname="([^"]+)"""")
+        val publicAttrRegex1 = Regex("""<public\b[^>]*\btype="attr"[^>]*\bname="([^"]+)"""")
+        val publicAttrRegex2 = Regex("""<public\b[^>]*\bname="([^"]+)"[^>]*\btype="attr"""")
 
-        document(layoutPath).use { doc ->
-            val nodes = doc.getElementsByTagName("*")
-            for (i in 0 until nodes.length) {
-                val element = nodes.item(i) as Element
-                if (element.hasAttribute("app:deletable")) {
-                    element.removeAttribute("app:deletable")
+        val declaredAttrs = hashSetOf<String>()
+        resDir.listFiles()
+            ?.filter { it.isDirectory && (it.name == "values" || it.name.startsWith("values-")) }
+            ?.forEach { valuesDir ->
+                valuesDir.resolve("attrs.xml").takeIf { it.isFile }?.readText()?.let { text ->
+                    attrNameRegex.findAll(text).forEach { declaredAttrs += it.groupValues[1] }
+                }
+                valuesDir.resolve("public.xml").takeIf { it.isFile }?.readText()?.let { text ->
+                    publicAttrRegex1.findAll(text).forEach { declaredAttrs += it.groupValues[1] }
+                    publicAttrRegex2.findAll(text).forEach { declaredAttrs += it.groupValues[1] }
                 }
             }
-        }
+        if (declaredAttrs.isEmpty()) return@apply
+
+        val resAutoNs = "http://schemas.android.com/apk/res-auto"
+        val nsPrefixRegex = Regex("""xmlns:([A-Za-z0-9_]+)="$resAutoNs"""")
+
+        resDir.listFiles()
+            ?.filter {
+                it.isDirectory &&
+                    it.name != "values" && !it.name.startsWith("values-") &&
+                    it.name != "raw" && !it.name.startsWith("raw-")
+            }
+            ?.forEach { subDir ->
+                subDir.listFiles()
+                    ?.filter { it.isFile && it.extension.equals("xml", ignoreCase = true) }
+                    ?.forEach { xmlFile ->
+                        val text = xmlFile.readText()
+                        if (resAutoNs !in text) return@forEach
+
+                        val dangling = hashSetOf<String>()
+                        for (prefixMatch in nsPrefixRegex.findAll(text)) {
+                            val prefix = prefixMatch.groupValues[1]
+                            val useRegex = Regex("""\b${Regex.escape(prefix)}:([A-Za-z0-9_]+)\s*=""")
+                            for (attrMatch in useRegex.findAll(text)) {
+                                val localName = attrMatch.groupValues[1]
+                                if (localName !in declaredAttrs) {
+                                    dangling += "$prefix:$localName"
+                                }
+                            }
+                        }
+                        if (dangling.isEmpty()) return@forEach
+
+                        document("res/${subDir.name}/${xmlFile.name}").use { doc ->
+                            val nodes = doc.getElementsByTagName("*")
+                            for (i in 0 until nodes.length) {
+                                val element = nodes.item(i) as Element
+                                for (attr in dangling) {
+                                    if (element.hasAttribute(attr)) {
+                                        element.removeAttribute(attr)
+                                    }
+                                }
+                            }
+                        }
+                    }
+            }
     }
 }
 
@@ -95,7 +140,23 @@ internal fun Document.addManifestActivity(
     application.appendChild(activity)
 }
 
+internal data class MethodSignature(
+    val definingClass: String,
+    val name: String,
+    val parameterTypes: List<String>,
+    val returnType: String,
+)
+
 internal fun Method.parameterTypeNames(): List<String> = parameterTypes.map(CharSequence::toString)
+
+internal fun Method.signature(): MethodSignature =
+    MethodSignature(definingClass, name, parameterTypeNames(), returnType)
+
+internal fun MethodReference.signature(): MethodSignature =
+    MethodSignature(definingClass, name, parameterTypes.map(CharSequence::toString), returnType)
+
+internal fun Method.invokeOpcode(): String =
+    if (AccessFlags.PRIVATE.isSet(accessFlags)) "invoke-direct" else "invoke-virtual"
 
 internal fun Method.references(): Sequence<Reference> =
     implementation?.instructions?.asSequence()
@@ -106,6 +167,9 @@ internal fun Method.invokes(classType: String, methodName: String): Boolean =
     references().any { ref ->
         ref is MethodReference && ref.definingClass == classType && ref.name == methodName
     }
+
+internal fun Method.invokes(signature: MethodSignature): Boolean =
+    references().any { ref -> ref is MethodReference && ref.signature() == signature }
 
 internal fun Method.referencesString(value: String): Boolean =
     references().any { ref -> ref is StringReference && ref.string == value }
@@ -142,13 +206,10 @@ internal fun BytecodePatchContext.singleMethod(
                 "${matches.map { (c, m) -> "${c.type}->${m.name}" }}",
         )
 }
-
-internal fun MutableClassDef.findMethod(method: Method): MutableMethod =
-    methods.single {
-        it.name == method.name &&
-            it.parameterTypeNames() == method.parameterTypeNames() &&
-            it.returnType == method.returnType
-    }
+internal fun MutableClassDef.findMethod(method: Method): MutableMethod {
+    val target = method.signature()
+    return methods.single { it.signature() == target }
+}
 
 internal fun MutableClassDef.addPublicNoArgMethod(
     name: String,

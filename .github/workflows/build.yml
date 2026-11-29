@@ -55,6 +55,13 @@ jobs:
               || { echo "$rve missing from $rvp" >&2; exit 1; }
           done
           echo "OK: extension dexes present in $(basename "$rvp")"
+          prop_version=$(grep -E '^version[[:space:]]*=' gradle.properties | head -n1 | sed -E 's/^version[[:space:]]*=[[:space:]]*//; s/[[:space:]]+$//')
+          patch_version=$(grep -E 'PATCH_VERSION[[:space:]]*=' patches/src/main/kotlin/app/revanced/patches/dcinside/SettingsPatch.kt | head -n1 | sed -E 's/.*"v?([^"]+)".*/\1/')
+          if [ -z "$prop_version" ] || [ "$prop_version" != "$patch_version" ]; then
+            echo "Version mismatch: gradle.properties='$prop_version' vs SettingsPatch.kt='$patch_version'" >&2
+            exit 1
+          fi
+          echo "OK: version matches ($prop_version)"
 
       - name: Upload .rvp artifact
         uses: actions/upload-artifact@v4

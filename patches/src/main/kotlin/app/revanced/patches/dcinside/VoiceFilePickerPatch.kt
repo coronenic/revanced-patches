@@ -2,7 +2,8 @@ package app.revanced.patches.dcinside
 
 import app.revanced.patcher.patch.bytecodePatch
 import app.revanced.patcher.patch.resourcePatch
-import com.android.tools.smali.dexlib2.AccessFlags
+import com.android.tools.smali.dexlib2.iface.Method
+
 /**
  * Adds an "upload an audio file" source to the DCInside voice-reply composer's 녹음하기 (record) tab.
  *
@@ -115,41 +116,50 @@ val voiceFilePickerPatch = bytecodePatch(
             defaultValue = false,
         )
 
-        // The composer view extends FrameLayout and keeps the real public getInputRecord():File
-        // even when R8 repackages the class out of com.dcinside.app.voice (5.3.32+).
-        val voiceClass = singleClass("VoiceRecordView (getInputRecord)") { classDef ->
+        // The composer view extends FrameLayout and exposes a no-arg File getter that creates the
+        // cache "voice" file (`getInputRecord()`), plus a no-arg void finalize using
+        // MediaMetadataRetriever. Prefer the real getter name if preserved, else match purely by
+        // bytecode structure so getter renaming also survives.
+        fun Method.isVoiceFinalize(): Boolean =
+            returnType == "V" &&
+                parameterTypes.isEmpty() &&
+                name != "<init>" &&
+                referencesClass("Landroid/media/MediaMetadataRetriever;")
+
+        fun Method.isVoiceTargetGetter(): Boolean =
+            returnType == "Ljava/io/File;" &&
+                parameterTypes.isEmpty() &&
+                name != "<init>" &&
+                referencesString("voice") &&
+                invokes("Landroid/content/Context;", "getCacheDir")
+
+        val voiceClass = singleClass("VoiceRecordView") { classDef ->
             classDef.superclass == "Landroid/widget/FrameLayout;" &&
-                classDef.methods.any { it.name == "getInputRecord" && it.returnType == "Ljava/io/File;" }
+                classDef.methods.any(Method::isVoiceFinalize) &&
+                (classDef.methods.any { it.name == "getInputRecord" && it.returnType == "Ljava/io/File;" } ||
+                    classDef.methods.any(Method::isVoiceTargetGetter))
         }
 
         val mutableClass = classDefs.getOrReplaceMutable(voiceClass)
         val voiceType = mutableClass.type
 
-        // Stop/finalize is the only void no-arg method that reads via MediaMetadataRetriever.
-        // R8 may publicize it (5.3.32+), so dispatch with invoke-direct only when private.
-        val finalizeMethod = mutableClass.methods.single { method ->
-            method.returnType == "V" &&
-                method.parameters.isEmpty() &&
-                method.name != "<init>" &&
-                method.referencesClass("Landroid/media/MediaMetadataRetriever;")
-        }
-        val finalizeInvoke = if (AccessFlags.PRIVATE.isSet(finalizeMethod.accessFlags)) {
-            "invoke-direct"
-        } else {
-            "invoke-virtual"
-        }
+        val targetMethod = mutableClass.methods.singleOrNull {
+            it.name == "getInputRecord" && it.parameterTypes.isEmpty() && it.returnType == "Ljava/io/File;"
+        } ?: mutableClass.methods.single(Method::isVoiceTargetGetter)
+
+        val finalizeMethod = mutableClass.methods.single(Method::isVoiceFinalize)
 
         check(mutableClass.methods.none {
             it.name == "revancedVoiceTarget" || it.name == "revancedVoiceFinalize"
         }) { "voice accessors already present; patch applied twice?" }
 
-        // File revancedVoiceTarget() { return getInputRecord(); }
+        // File revancedVoiceTarget() { return <getInputRecord>(); }
         mutableClass.addPublicNoArgMethod(
             name = "revancedVoiceTarget",
             returnType = "Ljava/io/File;",
             registers = 2,
             smali = """
-                invoke-virtual { p0 }, $voiceType->getInputRecord()Ljava/io/File;
+                ${targetMethod.invokeOpcode()} { p0 }, $voiceType->${targetMethod.name}()Ljava/io/File;
                 move-result-object v0
                 return-object v0
             """,
@@ -161,20 +171,21 @@ val voiceFilePickerPatch = bytecodePatch(
             returnType = "V",
             registers = 1,
             smali = """
-                $finalizeInvoke { p0 }, $voiceType->${finalizeMethod.name}()V
+                ${finalizeMethod.invokeOpcode()} { p0 }, $voiceType->${finalizeMethod.name}()V
                 return-void
             """,
         )
 
-        // Wire the upload button before the constructor returns (after layout inflation).
-        // R8 narrows the parameter from Context to Activity in 5.3.32+ and places cold ViewBinding
-        // throw blocks after return-void; invoke-static/range handles >15 registers cleanly.
-        val constructor = mutableClass.methods.single { method ->
-            method.name == "<init>" &&
-                method.parameterTypeNames().let {
-                    it == listOf("Landroid/content/Context;") || it == listOf("Landroid/app/Activity;")
-                }
-        }
+        // Wire the upload button before the inflating constructor returns. Matching by single ctor
+        // or LayoutInflater usage survives R8 narrowing the parameter to an Activity subtype or
+        // DCInside adding a delegating constructor; invoke-static/range handles >15 registers.
+        val constructors = mutableClass.methods.filter { it.name == "<init>" }
+        val constructor = constructors.singleOrNull()
+            ?: constructors.single { ctor ->
+                ctor.invokes("Landroid/view/LayoutInflater;", "from") ||
+                    ctor.invokes("Landroid/view/LayoutInflater;", "inflate") ||
+                    ctor.invokes("Landroid/view/View;", "inflate")
+            }
         constructor.insertBeforeReturnVoid(
             "invoke-static/range { p0 .. p0 }, " +
                 "Lapp/revanced/extension/dcinside/voice/VoiceFilePicker;->attach(Landroid/view/View;)V",

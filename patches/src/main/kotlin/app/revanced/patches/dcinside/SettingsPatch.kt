@@ -49,9 +49,22 @@ val revancedSettingsResourcePatch = resourcePatch(
                 "setting_last_version_title not found in fragment_settings.xml"
             }
 
-            // TextView -> ConstraintLayout (last-version cell) -> horizontal LinearLayout (version row).
-            val versionRow = lastVersionTitle.parentNode.parentNode as Element
-            // The vertical LinearLayout that holds the whole "정보" section.
+            // Walk up from the version label to its direct row inside the enclosing vertical
+            // LinearLayout ("정보" section), rather than assuming fixed wrapper depth.
+            var versionRow = lastVersionTitle.parentNode as? Element
+            while (versionRow != null) {
+                val parent = versionRow.parentNode as? Element
+                if (parent != null &&
+                    parent.tagName == "LinearLayout" &&
+                    parent.getAttribute("android:orientation") == "vertical"
+                ) {
+                    break
+                }
+                versionRow = parent
+            }
+            checkNotNull(versionRow) {
+                "vertical LinearLayout enclosing setting_last_version_title not found in fragment_settings.xml"
+            }
             val container = versionRow.parentNode as Element
             // New sibling row, mirroring the app's own clickable rows (e.g. setting_license).
             val row = doc.createElement(SETTINGS_ENTRY_VIEW).apply {
