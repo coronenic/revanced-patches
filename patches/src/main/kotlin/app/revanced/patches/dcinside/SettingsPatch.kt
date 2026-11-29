@@ -1,6 +1,6 @@
 package app.revanced.patches.dcinside
 
-import app.revanced.patcher.extensions.InstructionExtensions.addInstructions
+import app.revanced.patcher.extensions.addInstructions
 import app.revanced.patcher.patch.BytecodePatchContext
 import app.revanced.patcher.patch.bytecodePatch
 import app.revanced.patcher.patch.resourcePatch
@@ -39,31 +39,20 @@ val revancedSettingsResourcePatch = resourcePatch(
     description = "Layout + manifest changes for the ReVanced settings page.",
     use = false,
 ) {
-    compatibleWith("com.dcinside.app.android")
+    compatibleWith(DCINSIDE_PACKAGE)
+
+    dependsOn(fixDanglingAttributesResourcePatch)
 
     apply {
         document("res/layout/fragment_settings.xml").use { doc ->
-            // Locate the "최신 버전" title TextView.
-            // Match by id suffix: apktool decodes ids as "@id/…", jadx shows "@+id/…".
-            // The parser is not namespace-aware, so read the qualified attribute name directly.
-            val textViews = doc.getElementsByTagName("TextView")
-            var lastVersionTitle: Element? = null
-            for (i in 0 until textViews.length) {
-                val el = textViews.item(i) as Element
-                if (el.getAttribute("android:id").endsWith("setting_last_version_title")) {
-                    lastVersionTitle = el
-                    break
-                }
+            val lastVersionTitle = checkNotNull(doc.elementById("setting_last_version_title", "TextView")) {
+                "setting_last_version_title not found in fragment_settings.xml"
             }
-            checkNotNull(lastVersionTitle) { "setting_last_version_title not found in fragment_settings.xml" }
 
             // TextView -> ConstraintLayout (last-version cell) -> horizontal LinearLayout (version row).
             val versionRow = lastVersionTitle.parentNode.parentNode as Element
             // The vertical LinearLayout that holds the whole "정보" section.
             val container = versionRow.parentNode as Element
-
-            fun Element.androidAttr(name: String, value: String) = setAttribute("android:$name", value)
-
             // New sibling row, mirroring the app's own clickable rows (e.g. setting_license).
             val row = doc.createElement(SETTINGS_ENTRY_VIEW).apply {
                 androidAttr("orientation", "horizontal")
@@ -104,7 +93,7 @@ val revancedSettingsResourcePatch = resourcePatch(
                 androidAttr("src", "@drawable/list_arrow")
                 androidAttr("scaleType", "centerInside")
                 androidAttr("contentDescription", "@null")
-                setAttribute("app:tint", "?attr/icTintNormal")
+                appAttr("tint", "?attr/icTintNormal")
             }
             row.appendChild(arrow)
 
@@ -113,11 +102,7 @@ val revancedSettingsResourcePatch = resourcePatch(
         }
 
         document("AndroidManifest.xml").use { doc ->
-            val application = doc.getElementsByTagName("application").item(0) as Element
-            val activity = doc.createElement("activity")
-            activity.setAttribute("android:name", SETTINGS_ACTIVITY)
-            activity.setAttribute("android:exported", "false")
-            application.appendChild(activity)
+            doc.addManifestActivity(SETTINGS_ACTIVITY)
         }
     }
 }
@@ -128,7 +113,7 @@ val revancedSettingsPatch = bytecodePatch(
         "page, which lists the settings of the applied patches.",
     use = true,
 ) {
-    compatibleWith("com.dcinside.app.android")
+    compatibleWith(DCINSIDE_PACKAGE)
 
     dependsOn(revancedSettingsResourcePatch)
 
@@ -144,8 +129,8 @@ val revancedSettingsPatch = bytecodePatch(
 }
 
 private val BytecodePatchContext.settingsRegistry
-    get() = (classBy { it.type == SETTINGS_CLASS }
-        ?: error("settings extension not merged — depend on revancedSettingsPatch")).mutableClass
+    get() = classDefs[SETTINGS_CLASS]?.let(classDefs::getOrReplaceMutable)
+        ?: error("settings extension not merged — depend on revancedSettingsPatch")
 
 /**
  * Puts an on/off setting on the ReVanced settings page. The patch calling this must
@@ -159,8 +144,7 @@ fun BytecodePatchContext.addSwitchSetting(
     defaultValue: Boolean = false,
 ) {
     val declare = settingsRegistry.methods.first { it.name == DECLARE_METHOD }
-    declare.addInstructions(
-        declare.implementation!!.instructions.count() - 1,
+    declare.insertBeforeReturnVoid(
         """
             const-string v0, "${key.toSmaliLiteral()}"
             const-string v1, "${title.toSmaliLiteral()}"

@@ -50,7 +50,7 @@ jobs:
         run: |
           rvp=$(find patches/build/libs -name '*.rvp' ! -name '*sources*' ! -name '*javadoc*' | head -n1)
           if [ -z "$rvp" ]; then echo "No .rvp built" >&2; exit 1; fi
-          for rve in dcinside/signature-spoof.rve dcinside/voice-file-picker.rve; do
+          for rve in dcinside/signature-spoof.rve dcinside/settings.rve dcinside/voice-file-picker.rve; do
             unzip -l "$rvp" | grep -q "$rve" \
               || { echo "$rve missing from $rvp" >&2; exit 1; }
           done
